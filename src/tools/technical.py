@@ -257,31 +257,57 @@ def calc_kdj(
         D = pd.Series(index=rsv.index, dtype=float)
         J = pd.Series(index=rsv.index, dtype=float)
 
-        K.iloc[0] = 50
-        D.iloc[0] = 50
-        for i in range(1, len(rsv)):
-            K.iloc[i] = (2/3) * K.iloc[i-1] + (1/3) * rsv.iloc[i]
-            D.iloc[i] = (2/3) * D.iloc[i-1] + (1/3) * K.iloc[i]
+        # Find first valid rsv index; if all NaN, return empty
+        first_valid = rsv.first_valid_index()
+        if first_valid is None:
+            return json.dumps({
+                "symbol": symbol.upper(),
+                "params": {"n": n, "m1": m1, "m2": m2},
+                "current": {"K": None, "D": None, "J": None},
+                "crossovers": [],
+                "note": "Insufficient data for KDJ calculation",
+            }, default=_json_default, ensure_ascii=False)
+
+        first_idx = rsv.index.get_loc(first_valid)
+        K.iloc[first_idx] = 50.0
+        D.iloc[first_idx] = 50.0
+        for i in range(first_idx + 1, len(rsv)):
+            rsv_val = rsv.iloc[i]
+            k_val = K.iloc[i-1]
+            if pd.isna(rsv_val):
+                K.iloc[i] = k_val  # keep previous K when rsv is NaN
+            else:
+                K.iloc[i] = (2/3) * k_val + (1/3) * rsv_val
+            d_val = D.iloc[i-1]
+            k_i = K.iloc[i]
+            if pd.isna(d_val) or pd.isna(k_i):
+                D.iloc[i] = k_i
+            else:
+                D.iloc[i] = (2/3) * d_val + (1/3) * k_i
 
         J = 3 * K - 2 * D
 
-        # Crossovers
+        # Crossovers (skip rows where K or D is NaN)
         crossovers = []
         for i in range(1, len(K)):
-            prev_k, prev_d = K.iloc[i-1], D.iloc[i-1]
-            curr_k, curr_d = K.iloc[i], D.iloc[i]
+            curr_k = K.iloc[i]
+            curr_d = D.iloc[i]
+            prev_k = K.iloc[i-1]
+            prev_d = D.iloc[i-1]
+            if pd.isna(curr_k) or pd.isna(curr_d) or pd.isna(prev_k) or pd.isna(prev_d):
+                continue
             if prev_k < prev_d and curr_k > curr_d:
-                crossovers.append({"date": str(K.index[i])[:10], "type": "golden_cross", "K": round(_safe(curr_k), 2), "D": round(_safe(curr_d), 2)})
+                crossovers.append({"date": str(K.index[i])[:10], "type": "golden_cross", "K": round(curr_k, 2), "D": round(curr_d, 2)})
             elif prev_k > prev_d and curr_k < curr_d:
-                crossovers.append({"date": str(K.index[i])[:10], "type": "death_cross", "K": round(_safe(curr_k), 2), "D": round(_safe(curr_d), 2)})
+                crossovers.append({"date": str(K.index[i])[:10], "type": "death_cross", "K": round(curr_k, 2), "D": round(curr_d, 2)})
 
         return json.dumps({
             "symbol": symbol.upper(),
             "params": {"n": n, "m1": m1, "m2": m2},
             "current": {
-                "K": round(_safe(K.iloc[-1]), 2),
-                "D": round(_safe(D.iloc[-1]), 2),
-                "J": round(_safe(J.iloc[-1]), 2),
+                "K": round(float(K.iloc[-1]), 2) if not pd.isna(K.iloc[-1]) else None,
+                "D": round(float(D.iloc[-1]), 2) if not pd.isna(D.iloc[-1]) else None,
+                "J": round(float(J.iloc[-1]), 2) if not pd.isna(J.iloc[-1]) else None,
             },
             "crossovers": crossovers[-10:],
         }, default=_json_default, ensure_ascii=False)

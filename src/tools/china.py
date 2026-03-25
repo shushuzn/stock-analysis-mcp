@@ -177,6 +177,79 @@ def _fetch_tencent_quote(symbol: str) -> Optional[dict]:
 
 
 # ─────────────────────────────────────────────────────────────
+# Tencent historical K-line API (primary — works through proxy)
+# ─────────────────────────────────────────────────────────────
+
+def _period_to_tencent(period: str) -> str:
+    """Map period name to Tencent API period string."""
+    mapping = {"daily": "day", "weekly": "week", "monthly": "month"}
+    return mapping.get(period.lower(), "day")
+
+
+def _fetch_china_historical(
+    symbol: str,
+    period: str = "daily",
+    start: str = "",
+    end: str = "",
+    adjust: str = "qfq",
+) -> Optional[list[dict]]:
+    """Fetch historical OHLCV for China A-share via Tencent ifzq API.
+
+    API: https://web.ifzq.gtimg.cn/appstock/app/fqkline/get
+    Response: kline_dayqfq={"code":0,"data":{"sh600519":{"qfqday":[[date,open,close,high,low,vol],...]}}}
+    Period: day, week, month
+    Adjust: qfq (forward-adjusted), hfq (no adjustment)
+    """
+    sym = symbol.strip().upper().rjust(6, "0")
+    # Exchange prefix
+    if sym.startswith("6") or sym.startswith("601") or sym.startswith("688"):
+        prefix = "sh"
+    else:
+        prefix = "sz"
+
+    period_str = _period_to_tencent(period)
+    qfq = "hfq" if adjust == "hfq" else "qfq"
+    start_date = start or "2024-01-01"
+    end_date = end or datetime.now().strftime("%Y-%m-%d")
+
+    try:
+        url = (
+            f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            f"?_var=kline_{period_str}{qfq}"
+            f"&param={prefix}{sym},{period_str},{start_date},{end_date},300,{qfq}"
+            f"&r=0.1"
+        )
+        resp = _session.get(url, timeout=10)
+        raw = resp.text
+        if "=" in raw:
+            raw = raw[raw.index("=") + 1:]
+        data = json.loads(raw)
+
+        # Keys: "qfqday", "hfqday", "qfqweek", "hfqweek", "qfqmonth", "hfqmonth"
+        suffix = f"{qfq}{period_str}"  # e.g. "qfqday", "hfqweek"
+        records_raw = data.get("data", {}).get(f"{prefix}{sym}", {}).get(suffix, [])
+
+        if not records_raw:
+            return None
+
+        records = []
+        for r in records_raw:
+            if len(r) < 6:
+                continue
+            records.append({
+                "date": r[0],
+                "open":   _safe(r[1]),
+                "close":  _safe(r[2]),
+                "high":   _safe(r[3]),
+                "low":    _safe(r[4]),
+                "volume": int(float(r[5]) * 100) if r[5] else 0,  # lots → shares
+            })
+        return records
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────
 # Tools
 # ─────────────────────────────────────────────────────────────
 
@@ -241,9 +314,23 @@ def get_a_share_historical(
 ) -> str:
     """Get historical OHLCV for China A-share.
 
-    Tries: akshare → demo data
-    Note: Tencent does not provide free historical OHLCV API.
+    Tries: Tencent Finance API (ifzq) → akshare → demo data
+    Tencent provides day/week/month K-line with forward-adjustment via web.ifzq.gtimg.cn
     """
+    # Try Tencent historical API first (works through proxy)
+    records = _fetch_china_historical(symbol, period, start, end, adjust)
+    if records:
+        return json.dumps({
+            "symbol": symbol.upper(),
+            "market": "A-share",
+            "period": period,
+            "adjust": adjust,
+            "count": len(records),
+            "data": records[-100:],
+            "source": "tencent",
+        }, ensure_ascii=False)
+
+    # Fall back to akshare
     if AKSHARE_AVAILABLE:
         try:
             df = ak.stock_zh_a_hist(
@@ -270,7 +357,7 @@ def get_a_share_historical(
                         "turnover_rate": _safe(row.get("换手率")),
                     })
                 return json.dumps({
-                    "symbol": symbol,
+                    "symbol": symbol.upper(),
                     "market": "A-share",
                     "period": period,
                     "adjust": adjust,
@@ -283,14 +370,14 @@ def get_a_share_historical(
 
     # Demo fallback
     return json.dumps({
-        "symbol": symbol,
+        "symbol": symbol.upper(),
         "market": "A-share",
         "period": period,
         "adjust": adjust,
         "count": 0,
         "data": [],
         "source": "demo",
-        "error": "Historical data requires akshare with direct internet access. Returning demo (empty).",
+        "error": "All A-share historical sources failed.",
     }, ensure_ascii=False)
 
 
